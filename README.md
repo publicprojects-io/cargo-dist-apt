@@ -9,13 +9,14 @@ your GPG key, and pushes the result.
 
 ## Requirements
 
-**Run this on Linux.** The script needs `apt-ftparchive`, which isn't available on
-macOS. From a Mac, use a Linux virtual machine, container, or CI runner.
+The script runs on Linux and macOS. On macOS, install GNU dpkg with
+`brew install dpkg`. Packages built there get no automatic library dependencies;
+see [Things to know](#things-to-know).
 
 On Debian or Ubuntu:
 
 ```sh
-sudo apt install git jq gzip gnupg dpkg-dev apt-utils
+sudo apt install git jq gzip gnupg dpkg-dev
 ```
 
 With Rust installed through [rustup](https://rustup.rs):
@@ -64,7 +65,8 @@ install -m 0755 cargo-dist-apt ~/.cargo/bin/
 
 ## Usage
 
-Run from the root of your Rust project:
+Run from the root of your Rust project. A repository with no root `Cargo.toml`
+works too: the script uses the crate that `dist-workspace.toml` lists.
 
 ```sh
 cargo dist-apt [OPTIONS]    # when cargo-dist-apt is on your PATH
@@ -144,7 +146,7 @@ cargo dist-apt --gpg-key-id=0E3153FD --git-org=my-org
 | `*.deb` | Every release of every package. |
 | `Packages`, `Packages.gz` | Package index. |
 | `Release`, `Release.gpg`, `InRelease` | Checksums of the index, and their signatures. |
-| `<pkg>.asc` | Your public key. |
+| `<pkg>.asc` | Your public key. `<pkg>` is the Debian package name. |
 | `README.md`, `index.html` | Install instructions for your users. |
 | `.nojekyll` | Stops GitHub Pages from processing the files. |
 
@@ -154,13 +156,23 @@ Your users install with the commands shown in the published `README.md` and
 ## Things to know
 
 - **Package names.** The Debian package name can differ from the Cargo name. For
-  example, `my_app` becomes `my-app`, because Debian doesn't allow underscores.
-  The published instructions use the Debian name.
+  example, `my_app` becomes `my-app`, because Debian doesn't allow underscores,
+  and `name` under `[package.metadata.deb]` sets it outright. The published
+  files and instructions use the Debian name. If you already published
+  `<crate>.asc`, it stays and is kept up to date.
 - **Dependencies.** `cargo deb` detects library dependencies only where
   `dpkg-shlibdeps` can find the target's libraries. For the cross-compiled
-  architecture, the `Depends` field can be empty. Check it with
-  `dpkg-deb --field FILE.deb Depends`, or set `depends` under
-  `[package.metadata.deb]`.
+  architecture, and for both on macOS, the `Depends` field can be empty. To set
+  it yourself, list the Debian packages in your project's `Cargo.toml`:
+
+  ```toml
+  [package.metadata.deb]
+  depends = "libc6, zlib1g"  # replace with the packages your binary needs
+  ```
+
+  This list applies to both architectures and replaces automatic detection; to
+  keep detection as well, add `$auto` to the list. Check the result with
+  `dpkg-deb --field FILE.deb Depends`.
 - **Signing keys.** `--gpg-key-id` signs the APT metadata. The Git commit is
   signed with whichever key Git is configured to use.
 - **Republishing a version** replaces its published `.deb` files. Prefer a new
@@ -177,7 +189,7 @@ Your users install with the commands shown in the published `README.md` and
 | Message | What to do |
 | --- | --- |
 | `Missing dependencies:` | Install each item listed. The script exits with status 69. |
-| `Rust std for ... lacks it` | A Rust installation other than rustup's is first on your `PATH`. Put `~/.cargo/bin` first. |
+| `Rust std for ... lacks it` | A Rust installation other than rustup's is first on your `PATH`. Put `~/.cargo/bin` first. The script does this itself for Homebrew's Rust. |
 | `Several apps found` | Add `--pkg-name NAME`, or `--tag NAME-vVERSION`. |
 | `Could not detect GIT_ORG` | Add `--git-org ORG`, or set `repository` in `Cargo.toml`. |
 | `Cannot read <url>` | Create the repository, and check your SSH access to it. |
