@@ -183,9 +183,15 @@ JSON
         done
         case "$manifest" in
             Cargo.toml)
-                cat <<'JSON'
+                if [ "${SCP_REPO_URL:-0}" = "1" ]; then
+                    cat <<'JSON'
+{"packages":[{"name":"solo-cli","repository":"git@git.example.net:scp-org/solo-repo.git"}]}
+JSON
+                else
+                    cat <<'JSON'
 {"packages":[{"name":"solo-cli","repository":"https://github.com/solo-org/solo-repo"}]}
 JSON
+                fi
                 ;;
             first/Cargo.toml)
                 cat <<'JSON'
@@ -379,3 +385,48 @@ grep -qx 'solo-cli Cargo.toml' "$STUB_LOG" || fail "wrong manifest for root Carg
 [ -f "$TMP/apt4/solo_1.0.0_amd64.deb" ] || fail "solo amd64 .deb missing"
 [ -f "$TMP/apt4/solo.asc" ] || fail "solo.asc missing"
 echo "ok    single root Cargo.toml project works with --no-push"
+
+# 12. Fresh empty remote (no main branch yet), SCP git@host:org/repo URL,
+#     non-GitHub PAGES_URL warning, explicit --tag, and NO_PUSH=1 env var
+git init --bare -b main "$TMP/empty-remote.git" >/dev/null
+warn_out="$(cd "$TMP/single" && \
+    SINGLE_APP=1 \
+    SCP_REPO_URL=1 \
+    NO_PUSH=1 \
+    REPO_URL="file://$TMP/empty-remote.git" \
+    PAGES_URL="" \
+    APT_DIR="$TMP/apt5" \
+    "$SCRIPT" dist-apt --gpg-key-id="$FPR" --tag=custom-v1.0.0 2>&1 >/dev/null)"
+grep -q 'Warning: PAGES_URL is unset, so assuming GitHub Pages, not git.example.net' <<EOF || fail "missing non-GitHub PAGES_URL warning: $warn_out"
+$warn_out
+EOF
+grep -q -- '--tag=custom-v1.0.0' "$STUB_LOG" || fail "explicit --tag=custom-v1.0.0 not passed"
+grep -qx 'Origin: scp-org' "$TMP/apt5/Release" || fail "wrong Origin parsed from git@host:org/repo.git"
+[ "$(git -C "$TMP/apt5" log -1 --format=%G?)" = "G" ] || fail "empty-remote commit was not GPG-signed"
+if git -C "$TMP/empty-remote.git" rev-parse --verify main >/dev/null 2>&1; then
+    fail "NO_PUSH=1 unexpectedly pushed to empty remote"
+fi
+echo "ok    empty remote, SCP repo URL, --tag, dist-apt prefix, and NO_PUSH=1"
+
+# 13. prefer_rustup_toolchain switches from Homebrew rustc to CARGO_HOME/bin
+mkdir -p "$TMP/homebrew-bin" "$TMP/cargo-home/bin"
+cat > "$TMP/homebrew-bin/rustc" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--print" ] && [ "${2:-}" = "sysroot" ]; then
+    echo "/opt/homebrew/Cellar/rust/1.100.0"
+    exit 0
+fi
+echo "rustc 1.100.0"
+EOF
+chmod +x "$TMP/homebrew-bin/rustc"
+cp "$TMP/bin/rustc" "$TMP/cargo-home/bin/rustc"
+cp "$TMP/bin/cargo" "$TMP/cargo-home/bin/cargo"
+(cd "$TMP/single" && \
+    PATH="$TMP/homebrew-bin:$PATH" \
+    CARGO_HOME="$TMP/cargo-home" \
+    SINGLE_APP=1 \
+    NO_PUSH=1 \
+    APT_DIR="$TMP/apt6" \
+    "$SCRIPT" --gpg-key-id "$FPR" >/dev/null)
+[ -f "$TMP/apt6/solo_1.0.0_amd64.deb" ] || fail "prefer_rustup_toolchain failed to switch to CARGO_HOME/bin"
+echo "ok    prefer_rustup_toolchain switches from Homebrew rustc to CARGO_HOME/bin"

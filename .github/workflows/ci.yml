@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev gnupg jq shellcheck
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install dpkg gnupg jq shellcheck
+
+      - name: Check POSIX shell syntax and ShellCheck
+        run: |
+          sh -n bin/cargo-dist-apt
+          sh -n tests/test-cargo-dist-apt.sh
+          shellcheck bin/cargo-dist-apt tests/test-cargo-dist-apt.sh
+
+      - name: Run offline self-test suite
+        run: tests/test-cargo-dist-apt.sh

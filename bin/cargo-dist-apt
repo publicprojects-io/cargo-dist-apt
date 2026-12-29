@@ -573,6 +573,7 @@ generate_docs() {
     # Tell GitHub Pages to serve files as they are, without running Jekyll
     touch .nojekyll
     gpg --batch --yes --armor --export "$GPG_KEY_ID" > "${PKG_NAME}.asc"
+    [ -s "${PKG_NAME}.asc" ] || die "Failed to export GPG public key: $GPG_KEY_ID"
 
     # A key published earlier under the crate name stays current, so that
     # existing setup instructions keep working
