@@ -66,15 +66,17 @@ install -m 0755 cargo-dist-apt ~/.cargo/bin/
 ## Usage
 
 Run from the root of your Rust project. A repository with no root `Cargo.toml`
-works too: the script uses the crate that `dist-workspace.toml` lists.
+works too: the script finds the owning Cargo workspace among the `cargo:<dir>`
+members listed in `dist-workspace.toml`.
 
 ```sh
 cargo dist-apt [OPTIONS]    # when cargo-dist-apt is on your PATH
 ./cargo-dist-apt [OPTIONS]  # when it isn't
 ```
 
-A successful run **pushes to the `main` branch of your APT repository**; there is
-no dry-run option.
+A successful run **pushes to the `main` branch of your APT repository** unless
+you pass `--no-push` (or set `NO_PUSH=1`), which creates the signed commit in
+`APT_DIR` without pushing.
 
 ## Options
 
@@ -84,7 +86,8 @@ no dry-run option.
 | `--gpg-key-id ID` | **Required** unless `GPG_KEY_ID` is set. GPG key ID, fingerprint, or email that signs the APT metadata. |
 | `--git-org ORG` | Git organization or username. Default: `GIT_ORG`, then `GITHUB_ORG`, then the `repository` field in `Cargo.toml`. |
 | `--pkg-name NAME` | Package to publish. Default: `PKG_NAME`, then the only app that `cargo dist plan` reports. |
-| `--tag TAG` | Release tag passed to `cargo dist`, such as `v1.2.0` or `my-app-v1.2.0`. Default: `DIST_TAG`, then inferred by dist. |
+| `--tag TAG` | Release tag passed to `cargo dist`, such as `v1.2.0` or `my-app-v1.2.0`. Default: `DIST_TAG`, then inferred by dist (or `<pkg>-v<version>` when several apps exist). |
+| `--no-push` | Create the signed commit in `APT_DIR` without pushing to `origin/main`. |
 | `--` | End of options. |
 
 Each option that takes a value accepts `--name value` or `--name=value`.
@@ -97,6 +100,7 @@ Each option that takes a value accepts `--name value` or `--name=value`.
 | `GIT_ORG` | Same as `--git-org`. | From `Cargo.toml` |
 | `PKG_NAME` | Same as `--pkg-name`. | From `cargo dist plan` |
 | `DIST_TAG` | Same as `--tag`. | Inferred by dist |
+| `NO_PUSH` | Set to `1` to skip `git push` (same as `--no-push`). | `0` |
 | `APT_DIR` | Where `.deb` files are built and staged. It becomes its own Git repository, so don't point it at your project. | `target/apt` |
 | `GIT_HOST` | Git hosting domain. | From `Cargo.toml`, else `github.com` |
 | `REPO_URL` | Git remote that receives the APT repository. | `git@GIT_HOST:GIT_ORG/apt.git` |
@@ -137,7 +141,8 @@ cargo dist-apt --gpg-key-id=0E3153FD --git-org=my-org
    instructions.
 6. Writes `Packages`, `Packages.gz`, and `Release`, then signs `Release` into
    `Release.gpg` and `InRelease`.
-7. Makes a signed commit and pushes it to `main`.
+7. Makes a signed commit and pushes it to `main` (unless `--no-push` or
+   `NO_PUSH=1` is set).
 
 ## What gets published
 
@@ -189,7 +194,7 @@ Your users install with the commands shown in the published `README.md` and
 | Message | What to do |
 | --- | --- |
 | `Missing dependencies:` | Install each item listed. The script exits with status 69. |
-| `Rust std for ... lacks it` | A Rust installation other than rustup's is first on your `PATH`. Put `~/.cargo/bin` first. The script does this itself for Homebrew's Rust. |
+| `Rust std for ... lacks it` | A Rust installation other than rustup's is first on your `PATH`. Put `~/.cargo/bin` first. The script prefers `~/.cargo/bin` automatically when rustup is installed. |
 | `Several apps found` | Add `--pkg-name NAME`, or `--tag NAME-vVERSION`. |
 | `Could not detect GIT_ORG` | Add `--git-org ORG`, or set `repository` in `Cargo.toml`. |
 | `Cannot read <url>` | Create the repository, and check your SSH access to it. |
