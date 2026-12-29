@@ -20,13 +20,13 @@ touch "$TMP/project/second/Cargo.toml" "$TMP/project/second/Cargo.lock"
 cat > "$TMP/project/dist-workspace.toml" <<'EOF'
 # "cargo:commented-out"
 [workspace]
-members = ["cargo:first", "cargo:second"]
+members = ["cargo:first", "cargo:second"] # "cargo:inline-commented-out"
 EOF
 
 touch "$TMP/single/Cargo.toml" "$TMP/single/Cargo.lock"
 cat > "$TMP/single/dist-workspace.toml" <<'EOF'
 [workspace]
-members = ["cargo:."]
+members = ["cargo:./"]
 EOF
 
 export GNUPGHOME="$TMP/gnupg"
