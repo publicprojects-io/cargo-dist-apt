@@ -60,7 +60,7 @@ cross-compile. Git must be version 2.28 or later.
 Copy the script to a directory on your `PATH`:
 
 ```sh
-install -m 0755 cargo-dist-apt ~/.cargo/bin/
+install -m 0755 bin/cargo-dist-apt ~/.cargo/bin/
 ```
 
 ## Usage
@@ -199,3 +199,14 @@ Your users install with the commands shown in the published `README.md` and
 | `Could not detect GIT_ORG` | Add `--git-org ORG`, or set `repository` in `Cargo.toml`. |
 | `Cannot read <url>` | Create the repository, and check your SSH access to it. |
 | `gpg: signing failed: Inappropriate ioctl for device` | Run `export GPG_TTY=$(tty)`, then try again. |
+
+## Testing
+
+Run the offline self-test suite (uses stubbed `cargo`/`rustc`/`zig`, an
+ephemeral GPG key, and a local bare Git remote):
+
+```sh
+sh -n bin/cargo-dist-apt
+shellcheck bin/cargo-dist-apt tests/test-cargo-dist-apt.sh
+tests/test-cargo-dist-apt.sh
+```

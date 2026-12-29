@@ -430,3 +430,60 @@ cp "$TMP/bin/cargo" "$TMP/cargo-home/bin/cargo"
     "$SCRIPT" --gpg-key-id "$FPR" >/dev/null)
 [ -f "$TMP/apt6/solo_1.0.0_amd64.deb" ] || fail "prefer_rustup_toolchain failed to switch to CARGO_HOME/bin"
 echo "ok    prefer_rustup_toolchain switches from Homebrew rustc to CARGO_HOME/bin"
+
+# 14. Full APT metadata integrity: Release SHA256/sizes, Packages.gz content,
+#     and every Packages stanza's Filename/Size/SHA256 against files on disk
+python3 - "$TMP/apt2" <<'PY'
+import gzip, hashlib, pathlib, sys
+
+root = pathlib.Path(sys.argv[1])
+packages_raw = (root / "Packages").read_bytes()
+packages_gz = (root / "Packages.gz").read_bytes()
+assert gzip.decompress(packages_gz) == packages_raw, "Packages.gz content mismatch"
+
+release_lines = (root / "Release").read_text().splitlines()
+sha_idx = release_lines.index("SHA256:")
+entries = {}
+for line in release_lines[sha_idx + 1:]:
+    if not line.startswith(" "):
+        break
+    digest, size_s, name = line.split()
+    entries[name] = (digest, int(size_s))
+
+assert set(entries) == {"Packages", "Packages.gz"}, f"unexpected Release entries: {entries}"
+for name, (digest, size) in entries.items():
+    data = (root / name).read_bytes()
+    assert len(data) == size, f"size mismatch for {name}: {len(data)} != {size}"
+    assert hashlib.sha256(data).hexdigest() == digest, f"sha256 mismatch for {name}"
+
+stanzas = [s for s in packages_raw.decode().strip().split("\n\n") if s.strip()]
+assert len(stanzas) >= 5, f"expected >= 5 package stanzas, got {len(stanzas)}"
+html = (root / "index.html").read_text()
+for stanza in stanzas:
+    fields = dict(line.split(": ", 1) for line in stanza.splitlines() if ": " in line)
+    rel = fields["Filename"].removeprefix("./")
+    deb = root / rel
+    assert deb.is_file(), f"missing deb referenced in Packages: {rel}"
+    data = deb.read_bytes()
+    assert len(data) == int(fields["Size"]), f"Size mismatch for {rel}"
+    assert hashlib.sha256(data).hexdigest() == fields["SHA256"], f"SHA256 mismatch for {rel}"
+    assert f'href="{rel}"' in html, f"index.html missing link to {rel}"
+PY
+echo "ok    Release, Packages, Packages.gz, and index.html integrity verified"
+
+# 15. Default relative APT_DIR (target/apt) and reusing an existing APT_DIR
+(cd "$TMP/single" && SINGLE_APP=1 NO_PUSH=1 "$SCRIPT" --gpg-key-id "$FPR" >/dev/null)
+[ -d "$TMP/single/target/apt/.git" ] || fail "default target/apt was not initialized"
+(cd "$TMP/single" && SINGLE_APP=1 NO_PUSH=1 "$SCRIPT" --gpg-key-id "$FPR" >/dev/null)
+[ "$(git -C "$TMP/single/target/apt" log -1 --format=%G?)" = "G" ] || fail "rerun commit was not GPG-signed"
+echo "ok    default relative target/apt works and succeeds on rerun"
+
+# 16. Unreachable REPO_URL fails clearly without advancing anything
+err_out=""
+if err_out="$(cd "$TMP/single" && SINGLE_APP=1 NO_PUSH=1 REPO_URL="file://$TMP/does-not-exist.git" APT_DIR="$TMP/apt7" "$SCRIPT" --gpg-key-id "$FPR" 2>&1)"; then
+    fail "unreachable REPO_URL unexpectedly succeeded"
+fi
+grep -q "Cannot read file://$TMP/does-not-exist.git" <<EOF || fail "unexpected unreachable remote error: $err_out"
+$err_out
+EOF
+echo "ok    unreachable REPO_URL fails with clear error"
