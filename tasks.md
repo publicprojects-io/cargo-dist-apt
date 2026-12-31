@@ -2,10 +2,13 @@
 
 ## Status (2026-12-31)
 
-Fixes for the audit in `docs/audits/2026-12-31.md` are in place: 31 offline checks pass on macOS, and `tests/e2e-apt.sh` passes with real tools and `apt` on Ubuntu 24.04 (arm64). Hosted CI has not run on them yet.
+Fixes for the audit in `docs/audits/2026-12-31.md` are merged (`0433a74`): hosted CI passes, including 31 offline checks and `tests/e2e-apt.sh` with real tools and `apt`.
 
-- [ ] Publish `ucum-rust` with the new script, then point its READMEs, locales, website, skill, and `apt.yml` at `ucum-rust.github.io-apt.asc`. Publishing needs the signing key, and the new key file doesn't exist until then.
-- [ ] Re-vendor the script into the other projects that carry it, and delete each old `target/apt`.
+`ucum-rust/apt` was republished with the new script on 2026-12-31 (`d8e5f2e`), reusing the published `0.4.6` packages unchanged. The live install instructions pass with `apt` on Debian and Ubuntu.
+
+- [ ] Re-vendor the script into `ucum-rust` before its next publish. The old copy would put the per-package instructions back.
+- [ ] Point the `ucum-rust` READMEs, locales, website, skill, and `apt.yml` at `ucum-rust.github.io-apt.asc`. Following them after the new instructions breaks `apt` again.
+- [ ] Re-vendor the script into the other projects that carry it, delete each old `target/apt`, and republish.
 - [ ] Decide whether `Release` should carry `Valid-Until`. It would detect a stale index, but the repository would expire unless republished in time.
 
 ## Status (2026-12-29)
