@@ -13,8 +13,8 @@
 # OPTIONS:
 #   -h, --help          Show this help message, then exit.
 #   --gpg-key-id ID     (Required) GPG key ID, fingerprint, or email used to
-#                       sign the APT Release metadata and export <deb>.asc
-#                       (default: $GPG_KEY_ID).
+#                       sign the APT Release metadata (default: $GPG_KEY_ID).
+#                       It must match exactly one secret key that can sign now.
 #   --git-org ORG       Git organization or username (default: $GIT_ORG, then
 #                       $GITHUB_ORG, then parsed from Cargo.toml's
 #                       `repository` field).
@@ -25,6 +25,8 @@
 #                       my-app-v1.2.0 (default: $DIST_TAG, then inferred by
 #                       dist, or `<pkg>-v<version>` when several apps exist).
 #   --no-push           Create the signed commit in $APT_DIR without pushing.
+#   --replace           Allow new `.deb` contents under an already published
+#                       file name (same package, version, and architecture).
 #   --                  End of options.
 #
 #   Each option that takes a value accepts `--name value` or `--name=value`.
@@ -34,47 +36,51 @@
 #   GIT_ORG             Fallback Git organization/owner if --git-org is omitted.
 #   PKG_NAME            Fallback package name if --pkg-name is omitted.
 #   DIST_TAG            Fallback release tag if --tag is omitted.
-#   NO_PUSH             Set to `1` to skip `git push` (same as --no-push).
-#   APT_DIR             Directory where `.deb` files are built and staged
-#                       (default: `target/apt`). It becomes a Git repository of
-#                       its own, so never point it at your project.
+#   NO_PUSH             `1`, `true`, or `yes` skips `git push` (same as
+#                       --no-push); `0`, `false`, or `no` pushes.
+#   REPLACE             Same values as NO_PUSH; same as --replace.
+#   APT_DIR             Directory that holds the APT repository (default:
+#                       `target/apt`). Each run resets it to what is published.
+#                       It must be empty, or made by an earlier run for the
+#                       same $REPO_URL.
 #   GIT_HOST            Git hosting domain (default: parsed from Cargo.toml's
 #                       `repository` field, falling back to `github.com`).
 #   REPO_URL            Full Git remote URL to push the APT repository to
 #                       (default: `git@$GIT_HOST:$GIT_ORG/apt.git`).
-#   PAGES_URL           Public base URL where the APT repository is served
-#                       (default: `https://$GIT_ORG.github.io/apt`). Set this
-#                       when you don't use GitHub Pages.
+#   PAGES_URL           Public base URL where the APT repository is served.
+#                       Required unless $REPO_URL is $GIT_ORG/apt on github.com,
+#                       where the default is `https://$GIT_ORG.github.io/apt`.
 #
 # PREREQUISITES:
 #   - Linux, or macOS with GNU dpkg
-#   - cargo, rustc, cargo-dist, cargo-deb, jq
+#   - cargo, rustc, cargo-dist (`cargo dist` or `dist`), cargo-deb, jq
 #   - cargo-zigbuild and zig, to cross-compile
-#   - dpkg-deb (dpkg), dpkg-scanpackages (dpkg-dev)
+#   - dpkg and dpkg-deb (dpkg), dpkg-scanpackages (dpkg-dev)
 #   - sha256sum or shasum
-#   - gpg (with the private key for $GPG_KEY_ID)
+#   - gpg (with the private key for $GPG_KEY_ID) and gpgv
 #   - git 2.28 or later, with commit signing configured
 #   - a Git repository at $REPO_URL that you can push to (it may be empty)
 #   - gzip, plus the usual awk, grep, and sed
 #
 # WHAT IT DOES:
-#   1. Checks that every prerequisite is installed, and that the GPG secret key
-#      exists, then lists everything missing before doing any work.
+#   1. Checks that every prerequisite is installed, and that the GPG key can
+#      sign, then lists everything missing.
 #   2. Reads the package name and version from `cargo dist plan`.
-#   3. Runs `cargo dist build` for amd64 and arm64 Linux, then packages those
-#      same binaries into `.deb` files in `$APT_DIR` with `cargo deb --no-build`.
+#   3. Resets `$APT_DIR` to the published `origin/main`, and checks that the
+#      GPG signature and the signed Git commit work, before building.
+#   4. Runs `cargo dist build` for amd64 and arm64 Linux, then packages those
+#      same binaries into `.deb` files with `cargo deb --no-build`.
 #      Library dependencies are detected only where dpkg-shlibdeps can find
 #      the target's libraries, so check `Depends` for cross-compiled packages,
 #      and for every package built on macOS.
-#   4. Fetches the existing `origin/main` history (if present) and restores older
-#      `.deb` files so previous releases remain installable.
-#   5. Exports `<deb>.asc` and generates `README.md` and `index.html` with
+#   5. Exports the public key and generates `README.md` and `index.html` with
 #      DEB822 `.sources` install instructions and a list of all `.deb` files.
-#      <deb> is the Debian package name, which also names the `.deb` files: it
-#      differs from the crate name when `[package.metadata.deb]` sets `name`.
-#      A key already published as `<crate>.asc` is kept up to date as well.
+#      The instructions name the key after PAGES_URL, so that every package in
+#      a repository shares one setup. Key files published earlier, such as
+#      `<package>.asc`, are kept up to date.
 #   6. Generates multi-version `Packages`, `Packages.gz`, and `Release` files,
-#      then signs `Release` into `Release.gpg` and `InRelease`.
+#      signs `Release` into `Release.gpg` and `InRelease`, and checks both
+#      signatures against the published key.
 #   7. Creates a signed Git commit (`git commit -S`) and pushes it to `main`
 #      (unless `--no-push` or `NO_PUSH=1` is set). The commit is signed with
 #      the key that Git is configured to use, which can differ from $GPG_KEY_ID.
@@ -130,6 +136,20 @@ cargo_subcommand_exists() {
     cargo --list | grep -qE "^ +$1( |\$)"
 }
 
+# Succeed if cargo-dist is installed. Some installs provide only its `dist`
+# program, without the `cargo-dist` that `cargo dist` looks for. Sets DIST_CMD.
+find_cargo_dist() {
+    if cargo_subcommand_exists dist; then
+        DIST_CMD="cargo dist"
+        return 0
+    fi
+    # Other programs are also named `dist`, so ask what this one is
+    case $(dist --version 2>/dev/null </dev/null || true) in
+        "cargo-dist "*) DIST_CMD=dist ;;
+        *) return 1 ;;
+    esac
+}
+
 # Every missing prerequisite, one per line, filled in by preflight()
 MISSING=""
 
@@ -151,6 +171,23 @@ help() {
     awk 'NR > 2 { if (/^# ===/) exit; sub(/^# ?/, ""); print }' "$0"
 }
 
+# Print 1 or 0 for a yes/no setting. Anything else stops the run, because a
+# misread value could push when the user meant not to.
+parse_bool() {
+    case $2 in
+        1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]) echo 1 ;;
+        0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) echo 0 ;;
+        *) die "$1 must be 1, true, yes, 0, false, or no, not: $2" ;;
+    esac
+}
+
+# Refuse a value that is really the next option, as in `--git-org --no-push`
+reject_dash_value() {
+    case $2 in
+        -*) die "The value for $1 must not start with a dash: $2" ;;
+    esac
+}
+
 # Parse command line options; each one overrides its environment variable
 parse_options() {
     GPG_KEY_ID="${GPG_KEY_ID:-}"
@@ -158,6 +195,7 @@ parse_options() {
     PKG_NAME="${PKG_NAME:-}"
     DIST_TAG="${DIST_TAG:-}"
     NO_PUSH="${NO_PUSH:-0}"
+    REPLACE="${REPLACE:-0}"
 
     # `cargo dist-apt` passes the subcommand name as the first argument
     if [ "${1:-}" = "dist-apt" ]; then
@@ -221,6 +259,9 @@ parse_options() {
             --no-push)
                 NO_PUSH=1
                 ;;
+            --replace)
+                REPLACE=1
+                ;;
             -?*)
                 die "The command line option is unknown: $1"
                 ;;
@@ -233,6 +274,13 @@ parse_options() {
 
     # Every setting is an option, so reject leftover arguments
     [ $# -eq 0 ] || die "Unexpected argument: $1"
+
+    reject_dash_value --gpg-key-id "$GPG_KEY_ID"
+    reject_dash_value --git-org "$GIT_ORG"
+    reject_dash_value --pkg-name "$PKG_NAME"
+    reject_dash_value --tag "$DIST_TAG"
+    NO_PUSH=$(parse_bool NO_PUSH "$NO_PUSH")
+    REPLACE=$(parse_bool REPLACE "$REPLACE")
 }
 
 # Non-rustup Rust installs (such as Homebrew's) often lack Linux target
@@ -264,28 +312,27 @@ dist_workspace_members() {
     [ -f dist-workspace.toml ] || return 0
     awk '
         {
-            # Strip comments starting with # outside double-quoted strings
-            in_q = 0
+            # Strip comments starting with # outside quoted strings. TOML allows
+            # both quote characters; \047 is the single quote.
+            quote = ""
             esc = 0
             line = ""
             for (i = 1; i <= length($0); i++) {
                 c = substr($0, i, 1)
                 if (esc) {
-                    line = line c
                     esc = 0
-                } else if (c == "\\" && in_q) {
-                    line = line c
+                } else if (c == "\\" && quote == "\"") {
                     esc = 1
-                } else if (c == "\"") {
-                    in_q = !in_q
-                    line = line c
-                } else if (c == "#" && !in_q) {
+                } else if (quote == "" && (c == "\"" || c == "\047")) {
+                    quote = c
+                } else if (c == quote) {
+                    quote = ""
+                } else if (c == "#" && quote == "") {
                     break
-                } else {
-                    line = line c
                 }
+                line = line c
             }
-            while (match(line, /"cargo:[^"]+"/)) {
+            while (match(line, /["\047]cargo:[^"\047]+["\047]/)) {
                 token = substr(line, RSTART + 7, RLENGTH - 8)
                 print token
                 line = substr(line, RSTART + RLENGTH)
@@ -302,6 +349,17 @@ workspace_file() {
     else
         printf '%s/%s\n' "$dir" "$2"
     fi
+}
+
+# Set SIGN_FPR to the fingerprints of the secret keys that match $GPG_KEY_ID and
+# can sign now, one per line. Expired, revoked, and disabled keys don't count.
+find_signing_keys() {
+    SIGN_FPR=$(gpg --batch --with-colons --fingerprint --list-secret-keys "$GPG_KEY_ID" 2>/dev/null |
+        awk -F: '
+            $1 == "sec" { usable = ($2 !~ /[erdi]/ && $12 ~ /S/ && $12 !~ /D/) }
+            $1 == "ssb" { usable = 0 }
+            $1 == "fpr" && usable { print $10; usable = 0 }
+        ')
 }
 
 # Check every dependency before building, and report all that are missing
@@ -330,13 +388,15 @@ EOF
     require_command jq "apt install jq"
     require_command gzip "apt install gzip"
     require_command gpg "apt install gnupg"
+    require_command gpgv "apt install gpgv"
+    require_command dpkg "apt install dpkg"
     require_command dpkg-deb "apt install dpkg"
     require_command dpkg-scanpackages "apt install dpkg-dev"
     command_exists sha256sum || require_command shasum "apt install coreutils"
 
     # Cargo subcommands
     if command_exists cargo; then
-        cargo_subcommand_exists dist ||
+        find_cargo_dist ||
             missing cargo-dist "cargo install cargo-dist --locked"
         cargo_subcommand_exists deb ||
             missing cargo-deb "cargo install cargo-deb --locked"
@@ -365,8 +425,17 @@ EOF
 
     # An empty key ID is reported later, by resolve_config()
     if [ -n "$GPG_KEY_ID" ] && command_exists gpg; then
-        gpg --list-secret-keys "$GPG_KEY_ID" >/dev/null 2>&1 ||
-            missing "GPG secret key $GPG_KEY_ID" "see gpg --list-secret-keys"
+        find_signing_keys
+        case $SIGN_FPR in
+            "")
+                missing "usable GPG secret key $GPG_KEY_ID" \
+                    "it must exist, be able to sign, and not be expired or revoked; see gpg --list-secret-keys"
+                ;;
+            *"$NL"*)
+                missing "a single GPG key for $GPG_KEY_ID" \
+                    "several match, so pass one full fingerprint:${NL}$SIGN_FPR"
+                ;;
+        esac
     fi
 
     if [ -n "$MISSING" ]; then
@@ -375,13 +444,14 @@ EOF
     fi
 }
 
-# Run `cargo dist`, passing along the release tag when one is set
+# Run cargo-dist, passing along the release tag when one is set. DIST_CMD is
+# one or two words, so it is split on purpose.
 cargo_dist() {
     if [ -n "$DIST_TAG" ]; then
-        cargo dist "$@" --tag="$DIST_TAG"
-    else
-        cargo dist "$@"
+        set -- "$@" --tag="$DIST_TAG"
     fi
+    # shellcheck disable=SC2086
+    $DIST_CMD "$@"
 }
 
 # Find the Cargo workspace owning $PKG_NAME and set MANIFEST_PATH and METADATA
@@ -475,25 +545,112 @@ resolve_config() {
 
     REPO_URL="${REPO_URL:-git@${GIT_HOST}:${GIT_ORG}/apt.git}"
 
-    if [ -z "${PAGES_URL:-}" ] && [ "$GIT_HOST" != "github.com" ]; then
-        err "Warning: PAGES_URL is unset, so assuming GitHub Pages, not $GIT_HOST"
+    # The published instructions send users to PAGES_URL for packages and for
+    # the signing key, so guess it only when the remote proves who owns it
+    if [ -z "${PAGES_URL:-}" ]; then
+        case ${REPO_URL%.git} in
+            "git@github.com:$GIT_ORG/apt" | \
+                "ssh://git@github.com/$GIT_ORG/apt" | \
+                "https://github.com/$GIT_ORG/apt")
+                PAGES_URL="https://${GIT_ORG}.github.io/apt"
+                ;;
+            *)
+                die "Set PAGES_URL to the public URL that serves $REPO_URL"
+                ;;
+        esac
     fi
-    PAGES_URL="${PAGES_URL:-https://${GIT_ORG}.github.io/apt}"
     PAGES_URL="${PAGES_URL%/}"
 
-    # APT_DIR gets its own Git remote and commits, so it must not be a project
+    # apt refuses two sources for one URL with different Signed-By paths, so
+    # name the key and sources files after the URL, never after a package
+    APT_NAME=$(printf '%s' "${PAGES_URL#*://}" |
+        LC_ALL=C tr -c 'A-Za-z0-9._-' '-' | sed 's/^[^A-Za-z0-9]*//')
+    [ -n "$APT_NAME" ] || die "PAGES_URL is not a usable URL: $PAGES_URL"
+
+    # A subkey chosen with a trailing "!" must be passed to gpg as written
+    case $GPG_KEY_ID in
+        *!) SIGN_KEY=$GPG_KEY_ID ;;
+        *) SIGN_KEY=$SIGN_FPR ;;
+    esac
+}
+
+# Make a scratch directory that is removed when the script exits
+make_work_dir() {
+    WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/cargo-dist-apt.XXXXXX")
+    trap 'rm -rf "$WORK_DIR"' EXIT
+    trap 'exit 1' HUP INT TERM
+    DEB_DIR="$WORK_DIR/debs"
+    mkdir "$DEB_DIR"
+}
+
+# Make $APT_DIR a clean checkout of the published repository. Sets APT_DIR_ABS.
+prepare_apt_dir() {
+    # These would redirect the commands below to another repository, such as
+    # the project's own when this script runs from a Git hook
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+
     APT_DIR="${APT_DIR:-target/apt}"
-    [ ! -e "$APT_DIR/Cargo.toml" ] && [ ! -e "$APT_DIR/dist-workspace.toml" ] ||
-        die "APT_DIR must not be a Rust project directory: $APT_DIR"
+    mkdir -p "$APT_DIR"
+    APT_DIR_ABS="$(cd "$APT_DIR" && pwd -P)"
+
+    # Everything in this directory gets overwritten or removed, so accept only
+    # an empty one, or one that an earlier run made for the same remote
+    if [ -n "$(ls -A "$APT_DIR_ABS")" ]; then
+        { [ -d "$APT_DIR_ABS/.git" ] &&
+            [ "$(git -C "$APT_DIR_ABS" config --local --get cargo-dist-apt.remote)" = "$REPO_URL" ]; } ||
+            die "APT_DIR is not empty, and was not made by this script for $REPO_URL: $APT_DIR_ABS${NL}Choose an empty directory, or delete this one if it is an old staging directory."
+    fi
 
     project_dir="$(pwd)"
-    project_git_top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-    mkdir -p "$APT_DIR"
-    APT_DIR_ABS="$(cd "$APT_DIR" && pwd)"
-    if [ "$APT_DIR_ABS" = "$project_dir" ] ||
-        { [ -n "$project_git_top" ] && [ "$APT_DIR_ABS" = "$project_git_top" ]; }; then
-        die "APT_DIR must not be a Rust project directory: $APT_DIR"
+    cd "$APT_DIR_ABS"
+    sync_apt_dir
+    cd "$project_dir"
+}
+
+# Reset the current directory, which prepare_apt_dir() has vetted, to the
+# published 'main', so that only published files and new packages go out
+sync_apt_dir() {
+    [ -d .git ] || git init -q -b main
+    git config cargo-dist-apt.remote "$REPO_URL"
+
+    # An earlier run leaves the remote configured, so update it in that case
+    if git remote get-url origin >/dev/null 2>&1; then
+        git remote set-url origin "$REPO_URL"
+    else
+        git remote add origin "$REPO_URL"
     fi
+
+    # Status 2 means the remote has no 'main' yet. Any other failure must stop
+    # the run; otherwise older releases could be left out of the index.
+    status=0
+    git ls-remote --exit-code --heads origin main >/dev/null || status=$?
+    case $status in
+        0)
+            git fetch -q origin main
+            if git rev-parse -q --verify HEAD >/dev/null &&
+                ! git merge-base --is-ancestor HEAD origin/main; then
+                err "Warning: discarding an unpublished commit in $APT_DIR_ABS"
+            fi
+            git checkout -q -f -B main origin/main
+            ;;
+        2)
+            git update-ref -d refs/heads/main
+            git symbolic-ref HEAD refs/heads/main
+            git read-tree --empty
+            ;;
+        *) die "Cannot read $REPO_URL; check that it exists and you have access" ;;
+    esac
+    git clean -q -f -d -x
+}
+
+# Try both kinds of signature now, rather than after a long build
+check_signing() {
+    printf 'cargo-dist-apt\n' >"$WORK_DIR/check"
+    gpg_sign --clearsign -o "$WORK_DIR/check.asc" "$WORK_DIR/check" ||
+        die "Cannot sign with GPG key: $GPG_KEY_ID"
+    tree=$(git -C "$APT_DIR_ABS" mktree </dev/null)
+    git -C "$APT_DIR_ABS" commit-tree -S -m check "$tree" >/dev/null ||
+        die "Cannot make a signed Git commit; check git config user.signingkey"
 }
 
 # Build Linux binaries with `cargo dist`, then package those exact binaries.
@@ -506,7 +663,7 @@ build_packages() {
 
     # Each pair is <Rust target triple>:<Debian architecture>
     for pair in x86_64-unknown-linux-gnu:amd64 aarch64-unknown-linux-gnu:arm64; do
-        deb="$APT_DIR_ABS/${PKG_NAME}_${PKG_VERSION}_${pair#*:}.deb"
+        deb="$DEB_DIR/${PKG_NAME}_${PKG_VERSION}_${pair#*:}.deb"
 
         # --no-strip keeps each binary identical to the one dist built
         cargo deb \
@@ -528,11 +685,27 @@ build_packages() {
     CRATE_NAME=$PKG_NAME
     if [ "$DEB_NAME" != "$CRATE_NAME" ]; then
         for arch in amd64 arm64; do
-            mv "$APT_DIR_ABS/${CRATE_NAME}_${PKG_VERSION}_${arch}.deb" \
-                "$APT_DIR_ABS/${DEB_NAME}_${PKG_VERSION}_${arch}.deb"
+            mv "$DEB_DIR/${CRATE_NAME}_${PKG_VERSION}_${arch}.deb" \
+                "$DEB_DIR/${DEB_NAME}_${PKG_VERSION}_${arch}.deb"
         done
         PKG_NAME=$DEB_NAME
     fi
+
+    for deb in "$DEB_DIR"/*.deb; do
+        [ -n "$(dpkg-deb --field "$deb" Depends)" ] ||
+            err "Warning: ${deb##*/} declares no library dependencies"
+    done
+}
+
+# Copy the new packages into the repository (the current directory)
+add_packages() {
+    for deb in "$DEB_DIR"/*.deb; do
+        name=${deb##*/}
+        if [ -e "$name" ] && [ "$REPLACE" != "1" ] && ! cmp -s "$deb" "$name"; then
+            die "$name is already published with different contents; publish a new version, or pass --replace"
+        fi
+        cp "$deb" "$name"
+    done
 }
 
 # A version published earlier under the crate name must not be listed twice
@@ -545,63 +718,56 @@ drop_crate_named_debs() {
     done
 }
 
-# Ensure at least one .deb package exists in the current directory ($APT_DIR_ABS)
-verify_deb_files() {
-    found_deb=$(find . -name '*.deb' -not -path './.git/*' | head -n 1)
-    [ -n "$found_deb" ] || die "Error: no .deb files found in $APT_DIR_ABS"
+# Print the commands that a user runs to set up the repository and install
+install_commands() {
+    cat <<EOF
+sudo install -d -m 0755 /etc/apt/keyrings
+
+# Remove any earlier setup of this repository: apt refuses two with different keys
+grep -lxF 'URIs: ${PAGES_URL}' /etc/apt/sources.list.d/*.sources 2>/dev/null | xargs -r sudo rm -f
+
+curl -fsSL ${PAGES_URL}/${APT_NAME}.asc | sudo tee /etc/apt/keyrings/${APT_NAME}.asc >/dev/null
+sudo chmod 644 /etc/apt/keyrings/${APT_NAME}.asc
+
+cat <<SOURCES | sudo tee /etc/apt/sources.list.d/${APT_NAME}.sources >/dev/null
+Types: deb
+URIs: ${PAGES_URL}
+Suites: ./
+Signed-By: /etc/apt/keyrings/${APT_NAME}.asc
+SOURCES
+
+sudo apt update
+sudo apt install ${DEB_NAME}
+EOF
 }
 
-# Initialize Git on 'main', preserve commit history, and restore older .deb files
-restore_git_history() {
-    git init -b main
-
-    # An earlier run leaves the remote configured, so update it in that case
-    if git remote get-url origin >/dev/null 2>&1; then
-        git remote set-url origin "$REPO_URL"
-    else
-        git remote add origin "$REPO_URL"
-    fi
-
-    # Status 2 means the remote has no 'main' yet. Any other failure must stop
-    # the run; otherwise older releases could be left out of the index.
-    status=0
-    git ls-remote --exit-code --heads origin main >/dev/null || status=$?
-    case $status in
-        0) ;;
-        2) return 0 ;;
-        *) die "Cannot read $REPO_URL; check that it exists and you have access" ;;
-    esac
-
-    # Move HEAD to the published history without touching the new files
-    git fetch origin main
-    git reset --soft origin/main
-
-    # Restore every published .deb that isn't already here. Filter by name,
-    # because `git ls-tree` doesn't expand wildcards.
-    git ls-tree -r --name-only origin/main | while IFS= read -r deb; do
-        case $deb in
-            *.deb) [ -e "$deb" ] || git checkout origin/main -- "$deb" ;;
-        esac
-    done
-
-    # Unstage everything, so the index matches the published commit
-    git reset
+# Copy the public key to a file, unless the file already holds it
+publish_key() {
+    cmp -s "$WORK_DIR/key.asc" "$1" || cp "$WORK_DIR/key.asc" "$1"
 }
 
 # Export the GPG public key and generate README.md and index.html
 generate_docs() {
     # Tell GitHub Pages to serve files as they are, without running Jekyll
     touch .nojekyll
-    gpg --batch --yes --armor --export "$GPG_KEY_ID" > "${PKG_NAME}.asc"
-    [ -s "${PKG_NAME}.asc" ] || die "Failed to export GPG public key: $GPG_KEY_ID"
 
-    # A key published earlier under the crate name stays current, so that
-    # existing setup instructions keep working
-    if [ "$CRATE_NAME" != "$PKG_NAME" ] &&
-        git cat-file -e "HEAD:${CRATE_NAME}.asc" 2>/dev/null; then
-        cp "${PKG_NAME}.asc" "${CRATE_NAME}.asc"
-        git add -- "${CRATE_NAME}.asc"
-    fi
+    # Export by fingerprint: a name or email can match other people's keys
+    gpg --batch --yes --armor --export "$SIGN_FPR" >"$WORK_DIR/key.asc"
+    [ -s "$WORK_DIR/key.asc" ] || die "Failed to export GPG public key: $GPG_KEY_ID"
+    publish_key "${APT_NAME}.asc"
+    publish_key "${PKG_NAME}.asc"
+
+    # Every key published earlier stays current, so that existing setups and
+    # instructions keep working after a new key or a renamed package
+    for key in ./*.asc; do
+        if grep -q '^-----BEGIN PGP PUBLIC KEY BLOCK-----' "$key"; then
+            publish_key "$key"
+        fi
+    done
+
+    INSTALL_SH=$(install_commands)
+    INSTALL_HTML=$(printf '%s\n' "$INSTALL_SH" |
+        sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
 
     DEB_LIST_MD=""
     DEB_LIST_HTML=""
@@ -620,24 +786,12 @@ EOF
     cat > README.md <<EOF
 # ${PKG_NAME} APT Repository
 
-Official Debian/Ubuntu APT repository for **${PKG_NAME}** (latest: \`${PKG_VERSION}\`).
+Official Debian/Ubuntu APT repository for **${PKG_NAME}** (last published: \`${PKG_VERSION}\`).
 
 ## Installation
 
 \`\`\`sh
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL ${PAGES_URL}/${PKG_NAME}.asc | sudo tee /etc/apt/keyrings/${PKG_NAME}.asc >/dev/null
-sudo chmod 644 /etc/apt/keyrings/${PKG_NAME}.asc
-
-cat <<SOURCES | sudo tee /etc/apt/sources.list.d/${PKG_NAME}.sources >/dev/null
-Types: deb
-URIs: ${PAGES_URL}
-Suites: ./
-Signed-By: /etc/apt/keyrings/${PKG_NAME}.asc
-SOURCES
-
-sudo apt update
-sudo apt install ${DEB_NAME}
+${INSTALL_SH}
 \`\`\`
 
 ## Available Packages
@@ -661,22 +815,10 @@ h1, h2 { border-bottom: 1px solid #d0d7de; padding-bottom: 0.3rem; }
 </head>
 <body>
 <h1>${PKG_NAME} APT Repository</h1>
-<p>Latest release: <strong>${PKG_VERSION}</strong> &middot; <a href="${PKG_NAME}.asc">Download GPG Public Key</a></p>
+<p>Last published: <strong>${PKG_VERSION}</strong> &middot; <a href="${APT_NAME}.asc">Download GPG Public Key</a></p>
 
 <h2>Quick Install (Debian / Ubuntu)</h2>
-<pre><code>sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL ${PAGES_URL}/${PKG_NAME}.asc | sudo tee /etc/apt/keyrings/${PKG_NAME}.asc &gt;/dev/null
-sudo chmod 644 /etc/apt/keyrings/${PKG_NAME}.asc
-
-cat &lt;&lt;SOURCES | sudo tee /etc/apt/sources.list.d/${PKG_NAME}.sources &gt;/dev/null
-Types: deb
-URIs: ${PAGES_URL}
-Suites: ./
-Signed-By: /etc/apt/keyrings/${PKG_NAME}.asc
-SOURCES
-
-sudo apt update
-sudo apt install ${DEB_NAME}</code></pre>
+<pre><code>${INSTALL_HTML}</code></pre>
 
 <h2>Available Packages</h2>
 <ul>
@@ -724,9 +866,9 @@ gpg_sign() {
             GPG_TTY=$tty_path
             export GPG_TTY
         fi
-        gpg --yes --default-key "$GPG_KEY_ID" "$@"
+        gpg --yes --local-user "$SIGN_KEY" "$@"
     else
-        gpg --batch --yes --default-key "$GPG_KEY_ID" "$@"
+        gpg --batch --yes --local-user "$SIGN_KEY" "$@"
     fi
 }
 
@@ -746,6 +888,14 @@ generate_apt_metadata() {
     gpg_sign --clearsign -o InRelease Release
 }
 
+# Check the signatures the way apt will, against the key that users download
+verify_signatures() {
+    gpg --batch --yes --dearmor -o "$WORK_DIR/keyring.gpg" "${APT_NAME}.asc"
+    { gpgv --keyring "$WORK_DIR/keyring.gpg" InRelease &&
+        gpgv --keyring "$WORK_DIR/keyring.gpg" Release.gpg Release; } >/dev/null 2>&1 ||
+        die "The published key does not verify the signed Release files"
+}
+
 # Stage all repository artifacts, create a signed commit, and push to main
 publish_git_repo() {
     git add \
@@ -757,7 +907,7 @@ publish_git_repo() {
         Release \
         InRelease \
         Release.gpg
-    git add -- "${PKG_NAME}.asc"
+    git add -- ./*.asc
     find . -name '*.deb' -not -path './.git/*' -exec git add -- {} +
 
     git commit -S -m "Publish ${PKG_NAME} ${PKG_VERSION} APT repository (amd64, arm64)"
@@ -774,15 +924,18 @@ main() {
     prefer_rustup_toolchain
     preflight
     resolve_config
+    make_work_dir
+    prepare_apt_dir
+    check_signing
     build_packages
 
     # Everything from here on works inside the APT repository
     cd "$APT_DIR_ABS"
-    verify_deb_files
-    restore_git_history
+    add_packages
     drop_crate_named_debs
     generate_docs
     generate_apt_metadata
+    verify_signatures
     publish_git_repo
 }
 

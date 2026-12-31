@@ -76,18 +76,20 @@ cargo dist-apt [OPTIONS]    # when cargo-dist-apt is on your PATH
 
 A successful run **pushes to the `main` branch of your APT repository** unless
 you pass `--no-push` (or set `NO_PUSH=1`), which creates the signed commit in
-`APT_DIR` without pushing.
+`APT_DIR` without pushing. The next run discards an unpushed commit, so push it
+yourself if you want to keep it.
 
 ## Options
 
 | Option | Description |
 | --- | --- |
 | `-h`, `--help` | Show the help message, then exit. |
-| `--gpg-key-id ID` | **Required** unless `GPG_KEY_ID` is set. GPG key ID, fingerprint, or email that signs the APT metadata. |
+| `--gpg-key-id ID` | **Required** unless `GPG_KEY_ID` is set. GPG key ID, fingerprint, or email that signs the APT metadata. It must match exactly one secret key that can sign now. |
 | `--git-org ORG` | Git organization or username. Default: `GIT_ORG`, then `GITHUB_ORG`, then the `repository` field in `Cargo.toml`. |
 | `--pkg-name NAME` | Package to publish. Default: `PKG_NAME`, then the only app that `cargo dist plan` reports. |
 | `--tag TAG` | Release tag passed to `cargo dist`, such as `v1.2.0` or `my-app-v1.2.0`. Default: `DIST_TAG`, then inferred by dist (or `<pkg>-v<version>` when several apps exist). |
 | `--no-push` | Create the signed commit in `APT_DIR` without pushing to `origin/main`. |
+| `--replace` | Allow new `.deb` contents under an already published file name. |
 | `--` | End of options. |
 
 Each option that takes a value accepts `--name value` or `--name=value`.
@@ -100,11 +102,12 @@ Each option that takes a value accepts `--name value` or `--name=value`.
 | `GIT_ORG` | Same as `--git-org`. | From `Cargo.toml` |
 | `PKG_NAME` | Same as `--pkg-name`. | From `cargo dist plan` |
 | `DIST_TAG` | Same as `--tag`. | Inferred by dist |
-| `NO_PUSH` | Set to `1` to skip `git push` (same as `--no-push`). | `0` |
-| `APT_DIR` | Where `.deb` files are built and staged. It becomes its own Git repository, so don't point it at your project. | `target/apt` |
+| `NO_PUSH` | `1`, `true`, or `yes` skips `git push` (same as `--no-push`); `0`, `false`, or `no` pushes. | `0` |
+| `REPLACE` | Same values as `NO_PUSH`; same as `--replace`. | `0` |
+| `APT_DIR` | Directory that holds the APT repository. Each run resets it to what is published. It must be empty, or made by an earlier run for the same `REPO_URL`. | `target/apt` |
 | `GIT_HOST` | Git hosting domain. | From `Cargo.toml`, else `github.com` |
 | `REPO_URL` | Git remote that receives the APT repository. | `git@GIT_HOST:GIT_ORG/apt.git` |
-| `PAGES_URL` | Public URL where the APT repository is served. Set it if you don't use GitHub Pages. | `https://GIT_ORG.github.io/apt` |
+| `PAGES_URL` | Public URL where the APT repository is served. **Required** unless `REPO_URL` is `GIT_ORG/apt` on github.com. | `https://GIT_ORG.github.io/apt` |
 
 ## Examples
 
@@ -131,16 +134,17 @@ cargo dist-apt --gpg-key-id=0E3153FD --git-org=my-org
 
 ## What it does
 
-1. Checks every prerequisite, including the GPG secret key, and lists everything
-   missing before doing any work.
+1. Checks every prerequisite, including that the GPG key can sign, and lists
+   what is missing.
 2. Reads the package name and version from `cargo dist plan`.
-3. Runs `cargo dist build` for `x86_64` and `aarch64` Linux, then packages those
+3. Resets `APT_DIR` to the published history, and checks that the GPG signature
+   and the signed Git commit work, before building.
+4. Runs `cargo dist build` for `x86_64` and `aarch64` Linux, then packages those
    same binaries with `cargo deb --no-build`.
-4. Fetches the published history, and restores older `.deb` files.
 5. Exports your public key, and writes `README.md` and `index.html` with install
    instructions.
-6. Writes `Packages`, `Packages.gz`, and `Release`, then signs `Release` into
-   `Release.gpg` and `InRelease`.
+6. Writes `Packages`, `Packages.gz`, and `Release`, signs `Release` into
+   `Release.gpg` and `InRelease`, and checks both against the published key.
 7. Makes a signed commit and pushes it to `main` (unless `--no-push` or
    `NO_PUSH=1` is set).
 
@@ -151,7 +155,8 @@ cargo dist-apt --gpg-key-id=0E3153FD --git-org=my-org
 | `*.deb` | Every release of every package. |
 | `Packages`, `Packages.gz` | Package index. |
 | `Release`, `Release.gpg`, `InRelease` | Checksums of the index, and their signatures. |
-| `<pkg>.asc` | Your public key. `<pkg>` is the Debian package name. |
+| `<site>.asc` | Your public key, used by the install instructions. `<site>` comes from `PAGES_URL`, such as `my-org.github.io-apt`. |
+| `<pkg>.asc` | The same key under the Debian package name. |
 | `README.md`, `index.html` | Install instructions for your users. |
 | `.nojekyll` | Stops GitHub Pages from processing the files. |
 
@@ -163,8 +168,7 @@ Your users install with the commands shown in the published `README.md` and
 - **Package names.** The Debian package name can differ from the Cargo name. For
   example, `my_app` becomes `my-app`, because Debian doesn't allow underscores,
   and `name` under `[package.metadata.deb]` sets it outright. The published
-  files and instructions use the Debian name. If you already published
-  `<crate>.asc`, it stays and is kept up to date.
+  files use the Debian name.
 - **Dependencies.** `cargo deb` detects library dependencies only where
   `dpkg-shlibdeps` can find the target's libraries. For the cross-compiled
   architecture, and for both on macOS, the `Depends` field can be empty. To set
@@ -180,12 +184,21 @@ Your users install with the commands shown in the published `README.md` and
   `dpkg-deb --field FILE.deb Depends`.
 - **Signing keys.** `--gpg-key-id` signs the APT metadata. The Git commit is
   signed with whichever key Git is configured to use.
-- **Republishing a version** replaces its published `.deb` files. Prefer a new
-  version number.
-- **Staging directory.** Every `.deb` file in `APT_DIR` is published, including
-  any left over from an earlier run that failed.
-- **Several packages** can share one APT repository. The published instructions
-  describe only the most recently published package.
+- **Changing or renewing your key.** Publish with the new key; every `.asc` file
+  in the repository is updated. Existing users must download the key again by
+  rerunning the install commands, so announce the change before the old key
+  expires.
+- **Republishing a version.** If a published `.deb` file would change, the run
+  stops. Publish a new version, or pass `--replace`.
+- **Removing a release.** Delete its `.deb` files from the APT repository, then
+  publish again.
+- **Several packages** can share one APT repository, and share one key file and
+  one `.sources` file. The published instructions name only the most recently
+  published package.
+- **Upgrading from an earlier version of this script.** Delete your old
+  `target/apt`. Users who set up the repository with a `<pkg>.sources` file keep
+  working. The new instructions remove that file, because apt refuses two
+  sources for one URL with different keys.
 - **Size limits.** The repository grows with every release. GitHub rejects files
   over 100 MiB, and limits a Pages site to about 1 GB.
 
@@ -198,15 +211,28 @@ Your users install with the commands shown in the published `README.md` and
 | `Several apps found` | Add `--pkg-name NAME`, or `--tag NAME-vVERSION`. |
 | `Could not detect GIT_ORG` | Add `--git-org ORG`, or set `repository` in `Cargo.toml`. |
 | `Cannot read <url>` | Create the repository, and check your SSH access to it. |
+| `usable GPG secret key` | The key is missing, expired, revoked, or can't sign. Check `gpg --list-secret-keys`. |
+| `APT_DIR is not empty` | Delete the old staging directory, or choose an empty one. |
+| `Set PAGES_URL` | Set `PAGES_URL` to the public URL of your APT repository. |
+| `already published with different contents` | Publish a new version, or pass `--replace`. |
 | `gpg: signing failed: Inappropriate ioctl for device` | Run `export GPG_TTY=$(tty)`, then try again. |
 
 ## Testing
 
 Run the offline self-test suite (uses stubbed `cargo`/`rustc`/`zig`, an
-ephemeral GPG key, and a local bare Git remote):
+ephemeral GPG key, and a local bare Git remote). It also needs `python3`, and
+the lint step needs `shellcheck`:
 
 ```sh
 sh -n bin/cargo-dist-apt
-shellcheck bin/cargo-dist-apt tests/test-cargo-dist-apt.sh
+shellcheck bin/cargo-dist-apt tests/test-cargo-dist-apt.sh tests/e2e-apt.sh
 tests/test-cargo-dist-apt.sh
+```
+
+`tests/e2e-apt.sh` uses the real build tools, then installs two packages with
+`apt` by running the published instructions. It changes the system's apt setup,
+so run it only in a disposable Debian or Ubuntu machine or container:
+
+```sh
+E2E_DISPOSABLE=1 tests/e2e-apt.sh
 ```

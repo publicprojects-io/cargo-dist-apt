@@ -27,7 +27,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dpkg-dev gnupg jq shellcheck
+          sudo apt-get install -y --no-install-recommends dpkg-dev gnupg gpgv jq shellcheck
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
@@ -37,7 +37,25 @@ jobs:
         run: |
           sh -n bin/cargo-dist-apt
           sh -n tests/test-cargo-dist-apt.sh
-          shellcheck bin/cargo-dist-apt tests/test-cargo-dist-apt.sh
+          sh -n tests/e2e-apt.sh
+          shellcheck bin/cargo-dist-apt tests/test-cargo-dist-apt.sh tests/e2e-apt.sh
 
       - name: Run offline self-test suite
         run: tests/test-cargo-dist-apt.sh
+
+  e2e:
+    name: real tools and apt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev gnupg gpgv jq curl
+          python3 -m pip install --break-system-packages ziglang
+          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          cargo install --locked cargo-dist@0.33.1 cargo-deb@3.8.0 cargo-zigbuild
+
+      - name: Build, publish, and install two packages with apt
+        run: E2E_DISPOSABLE=1 tests/e2e-apt.sh

@@ -1,12 +1,20 @@
 # Tasks
 
+## Status (2026-12-31)
+
+Fixes for the audit in `docs/audits/2026-12-31.md` are in place: 31 offline checks pass on macOS, and `tests/e2e-apt.sh` passes with real tools and `apt` on Ubuntu 24.04 (arm64). Hosted CI has not run on them yet.
+
+- [ ] Publish `ucum-rust` with the new script, then point its READMEs, locales, website, skill, and `apt.yml` at `ucum-rust.github.io-apt.asc`. Publishing needs the signing key, and the new key file doesn't exist until then.
+- [ ] Re-vendor the script into the other projects that carry it, and delete each old `target/apt`.
+- [ ] Decide whether `Release` should carry `Valid-Until`. It would detect a stale index, but the repository would expire unless republished in time.
+
 ## Status (2026-12-29)
 
 All tasks in this repository are complete at `8fc6e48` (hosted CI green on `ubuntu-latest` and `macos-latest`, 16/16 offline self-tests in `tests/test-cargo-dist-apt.sh`, `sh -n` and `shellcheck` clean).
 
 ### Remaining work (external repositories)
 
-- [ ] Commit the already-synced `bin/cargo-dist-apt` inside the `ucum-rust` repository (currently copied byte-for-byte from `8fc6e48`, left uncommitted alongside other in-progress work in `ucum-rust`).
+- [x] Commit the already-synced `bin/cargo-dist-apt` inside the `ucum-rust` repository (`8587ea1`).
 
 ## Handoff from Claude (2026-12-28)
 
